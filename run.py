@@ -14,9 +14,37 @@ from utils import *
 from pytorch_msssim import ssim
 import yaml
 import cv2
+import matplotlib.pyplot as plt
+
+def save_depth_image(depth_tensor, path):
+    """ 将深度 Tensor 转换为伪彩色图片并保存 """
+    depth_np = depth_tensor.detach().cpu().numpy()
+    
+    # 自动降维：从 [1, H, W] 或 [3, H, W] 变为 [H, W]
+    if depth_np.ndim == 3:
+        depth_np = depth_np[0]
+    elif depth_np.ndim == 4:
+        depth_np = depth_np.squeeze()
+        if depth_np.ndim == 3: depth_np = depth_np[0]
+
+    mask = depth_np > 0
+    if not mask.any(): return
+    
+    # 归一化 (1%-99% 分位数，防止极端值干扰)
+    vmin = np.percentile(depth_np[mask], 1)
+    vmax = np.percentile(depth_np[mask], 99)
+    depth_norm = (depth_np - vmin) / (vmax - vmin + 1e-5)
+    depth_norm = np.clip(depth_norm, 0, 1)
+    
+    # 使用 Turbo 色图（更清晰地观察百叶窗细节）
+    color_map = plt.get_cmap('turbo')
+    depth_color = color_map(depth_norm)[:, :, :3]
+    
+    depth_img = Image.fromarray(np.uint8(depth_color * 255))
+    depth_img.save(path)
+
 def loadReplica(path):
     color_paths = sorted(glob.glob(os.path.join(path, "results/frame*.jpg")))
-    #print(path, color_paths)
     tstamp = [float(color_path.split("/")[-1].replace("frame", "").replace(".jpg", "").replace(".png", "")) for color_path in color_paths]
     return color_paths, tstamp
 
@@ -25,26 +53,20 @@ def loadTUM(path):
         color_paths = sorted(glob.glob(os.path.join(path, "rgb3/*.png")))
     else:
         color_paths = sorted(glob.glob(os.path.join(path, "rgb/*.png")))
-    #print(path, color_paths)
     tstamp = [float(color_path.split("/")[-1].replace("frame", "").replace(".jpg", "").replace(".png", "")) for color_path in color_paths]
     return color_paths, tstamp
 
 def loadKITTI(path):
     color_paths = sorted(glob.glob(os.path.join(path, "image_2/*.png")))
-    #print(path, color_paths)
     tstamp = np.loadtxt(os.path.join(path, "times.txt"), delimiter=' ', dtype=np.unicode_).astype(np.float32)
-    #tstamp = [float(color_path.split("/")[-1].replace("frame", "").replace(".jpg", "").replace(".png", "")) for color_path in color_paths]
     return color_paths, tstamp
 
 def loadEuRoC(path):
-    #print(path)
     color_paths = sorted(glob.glob(os.path.join(path, 'mav0/cam0/data/*.png')))    
-    #print(color_paths) 
     tstamp = [np.float64(x.split('/')[-1][:-4])/1e9 for x in color_paths]
     return color_paths, tstamp
 
 def associate_frames(tstamp_image, tstamp_pose, max_dt=0.08):
-    """ pair images, depths, and poses """
     associations = []
     for i, t in enumerate(tstamp_image):
         j = np.argmin(np.abs(tstamp_pose - t))
@@ -53,134 +75,110 @@ def associate_frames(tstamp_image, tstamp_pose, max_dt=0.08):
     return associations
 
 if __name__ == "__main__":
-    # Set up command line argument parser
     parser = ArgumentParser(description="evaluation script parameters")
     parser.add_argument("result_path", type=str, default = None)
     parser.add_argument("gt_path", type=str, default = None)
     parser.add_argument("--correct_scale", action="store_true")
     parser.add_argument("--show_plot", action="store_true")
     args = parser.parse_args()
+    
     sh_degree = 3
     gaussians = GaussianModel(sh_degree)
     bg_color = [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
     dirs = os.listdir(args.result_path)
-    # load model
+    
     width, height, fovx, fovy = 0,0,0,0
-    ts = []
-    Rs = []
     render_time = 0
     for file_name in dirs:
-        #print(file_name)
         if "shutdown" in file_name:
             iter = file_name.split("_")[0]
             ply_path = os.path.join(args.result_path, file_name, "ply/point_cloud/iteration_{}".format(iter), "point_cloud.ply")
             gaussians.load_ply(ply_path)
             with open (os.path.join(args.result_path, file_name, "ply", "cameras.json"), "r") as fin:
                 camera_paras = json.load(fin)
-            #print(camera_paras[0])
             width, height, fx, fy = camera_paras[0]["width"], camera_paras[0]["height"], camera_paras[0]["fx"], camera_paras[0]["fy"]
             fovx = focal2fov(fx, width)
             fovy = focal2fov(fy, height)
-            
-            render_time = np.loadtxt(os.path.join(args.result_path, file_name, "render_time.txt"), delimiter=' ', dtype=np.unicode_)
-            render_time = render_time[:, 1].astype(np.float32)
-            """ 
-            for camera_para in camera_paras:
-                ts.append(camera_para["position"])
-                Rs.append(camera_para["rotation"])
-                world_view_transform2 = getWorld2View2(np.array(camera_para["rotation"]), np.array(camera_para["position"]))
-                cam = MiniCam(width, height, fovx, fovy, world_view_transform2)
-                render_image = render(cam, gaussians, background)["render"]
-                predict_image_np = render_image.detach().cpu().numpy().transpose(1, 2, 0)
-                predict_image_img = Image.fromarray(np.uint8(predict_image_np*255))
-                predict_image_img.save(os.path.join(args.result_path, "image2", "{}.jpg".format(camera_para["img_name"])))
-            """
+            render_time_path = os.path.join(args.result_path, file_name, "render_time.txt")
+            if os.path.exists(render_time_path):
+                render_time_data = np.loadtxt(render_time_path, delimiter=' ', dtype=np.str_)
+                render_time = render_time_data[:, 1].astype(np.float32)
 
-    #load gt
     if "replica" in args.gt_path.lower():
         gt_color_paths, gt_tstamp = loadReplica(args.gt_path)
     elif "kitti" in args.gt_path.lower():
         gt_color_paths, gt_tstamp = loadKITTI(args.gt_path)   
     elif "euroc" in args.gt_path.lower():
-        print(args.gt_path)
         gt_color_paths, gt_tstamp = loadEuRoC(args.gt_path)  
     else:
         gt_color_paths, gt_tstamp = loadTUM(args.gt_path)
     
-    ## render and evaluation
     pose_path = os.path.join(args.result_path, "CameraTrajectory_TUM.txt")
+    # --- 核心修复：检查轨迹文件是否存在 ---
+    #if not os.path.exists(pose_path):
+    #    print(f"⚠️ 跳过场景 {file_name}: 找不到轨迹文件 {pose_path}")
+    #    continue
+    # ------------------------------------
     poses, tstamp = loadPose(pose_path)
-    #print(gt_tstamp)
     associations = associate_frames(tstamp, gt_tstamp)
+    
+    # 预设畸变参数
     distortion, K = None, None
-    crop_edge = 0
     if os.path.isfile(os.path.join(args.gt_path, "camera.yaml")):
         with open(os.path.join(args.gt_path, "camera.yaml"), 'r') as fin:
             camera_model = yaml.safe_load(fin)
-        K = np.eye(3)     
-        K[0, 0] = camera_model["fx"]     
-        K[1, 1] = camera_model["fy"]     
-        K[0, 2] = camera_model["cx"]   
-        K[1, 2] = camera_model["cy"]  
-        crop_edge = camera_model["crop_edge"]
+        K = np.eye(3)
+        K[0,0], K[1,1], K[0,2], K[1,2] = camera_model["fx"], camera_model["fy"], camera_model["cx"], camera_model["cy"]
         distortion = np.array(camera_model['distortion']) if 'distortion' in camera_model else None
         re_u, re_v = cv2.initUndistortRectifyMap(K, distortion, None, K, (camera_model["W"], camera_model["H"]), m1type=cv2.CV_32FC1)
 
-    #if not os.path.exists(os.path.join(args.result_path, "eval.txt")):
     os.makedirs(os.path.join(args.result_path, "image"), exist_ok=True)
-    psnr_list, ssim_list, lpips_list, time_list= [], [], [], []
-    #for c2w, stamp in tqdm(zip(poses, tstamp), desc="rendering"):
-    for index  in trange(len(associations), desc="rendering {}".format(args.result_path.split("/")[-1])):
+    os.makedirs(os.path.join(args.result_path, "depth"), exist_ok=True) # 创建深度文件夹
+
+    psnr_list, ssim_list, lpips_list, time_list = [], [], [], []
+    
+    for index in trange(len(associations), desc="eval"):
         (result_indx, gt_indx) = associations[index]
         w2c = np.linalg.inv(poses[result_indx])
         cam = MiniCam(width, height, fovx, fovy, w2c)
+        
         t0 = time.time()
-        render_image = render(cam, gaussians, background)["render"]
+        out = render(cam, gaussians, background)
+        render_image = out["render"] # [3, H, W]
+        render_depth = out["depth"]
         t1 = time.time() - t0
-        render_image = render_image.permute(1, 2, 0)
-        gt_image = Image.open(gt_color_paths[gt_indx])
-        gt_image = np.array(gt_image)
-        if(len(gt_image.shape)<3):
-            gt_image = np.broadcast_to(gt_image[..., None], (gt_image.shape[0],gt_image.shape[1],3))
 
+        # 处理 GT
+        gt_img = Image.open(gt_color_paths[gt_indx])
+        gt_np = np.array(gt_img)
+        if gt_np.ndim < 3: gt_np = np.stack([gt_np]*3, axis=-1)
+        
         if distortion is not None:
-            #print(K, distortion)
-            gt_image_mask = np.ones_like(gt_image)
-            #gt_image = cv2.undistort(np.array(gt_image), K, distortion)
-            gt_image = cv2.remap(np.array(gt_image), re_u, re_v, interpolation=cv2.INTER_LINEAR, borderValue=[0,0,0])
-            #os.makedirs(os.path.join(args.result_path, "image_gt"), exist_ok=True)
-            #cv2.imwrite(os.path.join(args.result_path, "image_gt", gt_color_paths[gt_indx].split("/")[-1]), gt_image[:,:,[2,1,0]])
-            #gt_image_mask = cv2.undistort(gt_image_mask, K, distortion)
-            gt_image_mask = cv2.remap(gt_image_mask, re_u, re_v, interpolation=cv2.INTER_LINEAR, borderValue=[0,0,0])
-            gt_image_mask = torch.from_numpy(np.array(gt_image_mask)).to("cuda")
-            render_image = gt_image_mask * render_image
-            
+            gt_np = cv2.remap(gt_np, re_u, re_v, interpolation=cv2.INTER_LINEAR, borderValue=[0,0,0])
 
-        gt_image_torch = torch.from_numpy(np.array(gt_image)).to("cuda") / 255.0
-        val_loss = img2mse(render_image, gt_image_torch)
-        val_psnr = mse2psnr(val_loss, render_image.device)
-        #val_ssim = calculate_ssim(color_np, gt_color_np, channel_axis=-1, data_range=gt_color_np.max() - gt_color_np.min())
-        val_ssim = ssim(render_image.permute([2, 1, 0]).unsqueeze(0), gt_image_torch.permute([2, 1, 0]).unsqueeze(0), data_range=1).item()
-        val_lpips = LPIPS.calculate(render_image.type(torch.float32), gt_image_torch.type(torch.float32), render_image.device)
-        
-        render_image = torch.clamp(render_image, 0.0, 1.0)
-        predict_image_np = render_image.detach().cpu().numpy()
-        predict_image_img = Image.fromarray(np.uint8(predict_image_np*255))
-        predict_image_img.save(os.path.join(args.result_path, "image", gt_color_paths[gt_indx].split("/")[-1]))
-        
-        psnr_list.append(val_psnr.item())
-        ssim_list.append(val_ssim)
-        lpips_list.append(val_lpips.item())
+        gt_torch = torch.from_numpy(gt_np).to("cuda").float() / 255.0 # [H, W, 3]
+
+        # 核心：对齐维度为 [1, 3, H, W] 计算指标
+        img_a = render_image.unsqueeze(0) # [1, 3, H, W]
+        img_b = gt_torch.permute(2, 0, 1).unsqueeze(0) # [1, 3, H, W]
+
+        psnr_val = mse2psnr(img2mse(img_a, img_b), "cuda").item()
+        ssim_val = ssim(img_a, img_b, data_range=1.0).item()
+        lpips_val = LPIPS.calculate(img_a, img_b, "cuda").item()
+
+        psnr_list.append(psnr_val)
+        ssim_list.append(ssim_val)
+        lpips_list.append(lpips_val)
         time_list.append(t1)
 
-    psnr_list = np.array(psnr_list)
-    ssim_list = np.array(ssim_list)
-    lpips_list = np.array(lpips_list)
-    time_list = np.array(time_list)
-    np.savetxt(os.path.join(args.result_path, "psnr.txt"), psnr_list)
-    np.savetxt(os.path.join(args.result_path, "ssim.txt"), ssim_list)
-    np.savetxt(os.path.join(args.result_path, "lpips.txt"), lpips_list)
+        # 保存图片
+        img_name = gt_color_paths[gt_indx].split("/")[-1]
+        #rgb_save = (img_a.squeeze().permute(1, 2, 0).clamp(0, 1).cpu().numpy() * 255).astype(np.uint8)
+        # 增加 .detach() 来切断梯度追踪
+        rgb_save = (img_a.detach().squeeze().permute(1, 2, 0).clamp(0, 1).cpu().numpy() * 255).astype(np.uint8)
+        Image.fromarray(rgb_save).save(os.path.join(args.result_path, "image", img_name))
+        save_depth_image(render_depth, os.path.join(args.result_path, "depth", "depth_" + img_name))
 
     with open(os.path.join(args.result_path, "TrackingTime.txt"), "r") as fin:
         tracking_time = fin.readlines()
@@ -257,6 +255,14 @@ if __name__ == "__main__":
         pose_relation=PoseRelation.translation_part, align=True, correct_scale=args.correct_scale)
     result_rotation_part = main_ape.ape(traj_ref, traj_est, est_name='rot', pose_relation=PoseRelation.rotation_part, 
                                         align=True, correct_scale=args.correct_scale)
+    #使用角度的误差
+    #result_rotation_part = main_ape.ape(
+    #traj_ref, traj_est, 
+    #est_name='rot', 
+    #pose_relation=PoseRelation.rotation_angle_deg, # <--- 关键修改：计算角度误差(度)
+    #align=True, 
+    #correct_scale=False # <--- 关键修改：旋转不需要缩放
+#)
 
     out_path=os.path.join(args.result_path, "metrics_traj.txt")
     with open(out_path, 'w') as fp:

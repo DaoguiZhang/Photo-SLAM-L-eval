@@ -36,8 +36,12 @@ def save_pose_as_tum(path, poses):
 
 folders = os.listdir(args.replica_dataset_path)
 for folder in folders:
-    path = os.path.join(args.replica_dataset_path, folder, "/traj.txt")
+    path = os.path.join(args.replica_dataset_path, folder, "traj.txt")
+    #print(args.replica_dataset_path)
+    #print(folder)
+    print(path)
     if os.path.exists(path):
         poses = load_poses(path)
+        #print(path)
         save_pose_as_kitti(path.replace("traj.txt", "pose.txt"), poses)
         save_pose_as_tum(path.replace("traj.txt", "pose_TUM.txt"), poses)

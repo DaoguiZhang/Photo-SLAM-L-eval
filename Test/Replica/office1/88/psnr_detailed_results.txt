@@ -1,0 +1,6 @@
+Image_Name	PSNR_No_Line	PSNR_Line	Difference(Line - NoLine)
+frame000088.jpg	37.4377	30.6834	-6.7542
+frame000089.jpg	37.7002	30.7963	-6.9039
+frame000090.jpg	37.3176	30.6537	-6.6639
+--------------------------------------------------
+AVERAGE	37.4852	30.7111	-6.7740
